@@ -105,6 +105,8 @@ def analizar(data: Analisis, db: Session = Depends(get_db)):
                 sug["proveedor_id"] = prov.id
                 if not sug.get("rubro") and prov.rubro:
                     sug["rubro"] = prov.rubro
+        if not sug.get("categoria") and d.get("tipo") == "Recibo":
+            sug["categoria"] = "Honorarios"  # recibos (p. ej. la Caja por la certificación de balances); se puede cambiar
         faltan = [n for k, n in (("cuit", "CUIT"), ("fecha", "fecha"), ("numero", "número"), ("importe", "total")) if not d.get(k)]
         dudosos = [k for k, v in f["fuentes"].items() if v in ("ocr corregido", "estimado") and k in ("cuit", "fecha", "numero", "importe")]
         fuera = bool(d.get("fecha")) and (d["fecha"].year, d["fecha"].month) != (data.anio, data.mes)

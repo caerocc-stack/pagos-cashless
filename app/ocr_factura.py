@@ -11,7 +11,7 @@ import re
 from datetime import date
 from decimal import Decimal
 
-from app.factura_pdf import TIPOS_AFIP, _importe, cuit_valido, digitos, leer_qr_afip
+from app.factura_pdf import EMISORES_CONOCIDOS, TIPOS_AFIP, _importe, cuit_valido, digitos, leer_qr_afip, leer_recibo
 
 PREFIJOS = ("20", "23", "24", "27", "30", "33", "34")
 # confusiones habituales del OCR entre dígitos (y letras que se leen como dígitos)
@@ -226,6 +226,8 @@ def buscar_importe(texto: str) -> tuple[Decimal | None, str]:
 def razon_social(texto: str, cuit: str | None, proveedores: dict[str, str]) -> tuple[str | None, str]:
     if cuit and cuit in proveedores:
         return proveedores[cuit], "proveedor"
+    if cuit in EMISORES_CONOCIDOS:
+        return EMISORES_CONOCIDOS[cuit], "proveedor"
     # rótulo "Razón Social:" del emisor (el del cliente es APAI: "Apellido y Nombre / Razón Social")
     for m in re.finditer(r"(?<!/ )Raz[oó]n\s+Soc[il]al\s*[:;.]?\s*([^\n]+?)(?:\s+F[oe]cha|\s+C\.?U\.?I\.?T|\s+Domicilio|$)", texto, re.I | re.M):
         nombre = m.group(1).strip(" .:-|")
@@ -265,6 +267,13 @@ def leer_pagina(texto: str, qr_texto: str | None, cuit_apai: str, proveedores: d
     poner("cae", m.group(1) if m else None, "ocr")
     for k, v in codigo_barras(texto).items():  # código de barras de AFIP: exacto
         poner(k, v, "codigo de barras")
+    if not d.get("numero") and not d.get("cae") and not qr:
+        # recibo sin numeración de AFIP (Caja de Ciencias Económicas, etc.): número de recibo y total
+        r = leer_recibo(_numeros(texto))
+        if r.get("numero"):
+            for k in ("tipo", "numero", "importe"):
+                poner(k, r.get(k), "ocr")
+            d["es_recibo"] = True
     if qr:  # el QR de AFIP es exacto: manda sobre el OCR
         for k in ("cuit", "tipo", "punto_venta", "numero", "fecha", "importe", "cae"):
             poner(k, qr.get(k), "qr")

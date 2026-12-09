@@ -7,6 +7,8 @@ Lectura de facturas en PDF (las que suben los proveedores en /facturas).
    (para verificar que la factura esté hecha a nombre de APAI).
 Funciona con las facturas electrónicas de AFIP ("Comprobantes en línea") y con la mayoría de los sistemas
 de facturación; si no encuentra lo esencial, la factura queda para cargar a mano.
+3) Recibos sin número de factura de AFIP (entidades exentas, como la Caja de Ciencias Económicas por la
+   certificación de balances): se toma el número de recibo, la fecha, el total y el detalle (ver leer_recibo).
 """
 import base64
 import io
@@ -16,11 +18,15 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 TIPOS_AFIP = {
-    1: "Factura A", 2: "Comprobante", 3: "Nota de Crédito",
-    6: "Factura B", 7: "Comprobante", 8: "Nota de Crédito",
-    11: "Factura C", 12: "Comprobante", 13: "Nota de Crédito",
-    51: "Factura A", 52: "Comprobante", 53: "Nota de Crédito",
+    1: "Factura A", 2: "Comprobante", 3: "Nota de Crédito", 4: "Recibo",
+    6: "Factura B", 7: "Comprobante", 8: "Nota de Crédito", 9: "Recibo",
+    11: "Factura C", 12: "Comprobante", 13: "Nota de Crédito", 15: "Recibo",
+    51: "Factura A", 52: "Comprobante", 53: "Nota de Crédito", 54: "Recibo",
     81: "Ticket", 82: "Ticket", 83: "Ticket",
+}
+# Emisores de recibos que no ponen su nombre completo en el texto (en el PDF es un logo o una sigla)
+EMISORES_CONOCIDOS = {
+    "30599421846": "Caja de Seguridad Social para los Profesionales en Ciencias Económicas de la Provincia de Buenos Aires",
 }
 NC_AFIP = {3, 8, 13, 53}
 QR_HOSTS = ("afip.gob.ar/fe/qr", "arca.gob.ar/fe/qr", "afip.gob.ar/genericos/comprobantes/cae", "arca.gob.ar/genericos/comprobantes/cae")
@@ -174,6 +180,101 @@ def _texto_pdf(contenido: bytes) -> tuple[str, list[str]]:
         return texto, [h.get("uri") or "" for h in (p.hyperlinks or [])]
 
 
+# ---------------------------------------------------------------- recibos sin número de factura
+
+MONTO_AR = r"(?<![\d.,])(?:\d{1,3}(?:\.\d{3})+|\d+),\d{2}(?![\d,])"     # 344.680,98 / 980,00
+RECIBO_NRO = re.compile(r"\bRecibo\s*N\s*(?:[°º*o]|ro|[uú]mero)?\s*\.?\s*:?\s*"
+                        r"([A-Z]{1,6}\s?-\s?\d{4,}|\d[\d-]{2,}\d)", re.I)
+PERIODO = r"\b(\d{1,2}/\d{4})\b"
+
+
+def _montos_ar(s: str) -> list[Decimal]:
+    return [v for v in (_importe(x) for x in re.findall(MONTO_AR, s or "")) if v is not None]
+
+
+def _tramo(plano: str, inicio: str, fin: str, largo: int = 400) -> str | None:
+    """Texto que sigue al rótulo `inicio`, cortado donde empieza `fin`."""
+    m = re.search(inicio, plano, re.I | re.M)
+    if not m:
+        return None
+    t = plano[m.end():m.end() + largo]
+    corte = re.search(fin, t, re.I | re.M)
+    return t[:corte.start()] if corte else t
+
+
+def _detalle_recibo(plano: str) -> list[dict]:
+    """Renglones del detalle: 'H.P. Auditoría' / '8/2026 1 201.063,90' (en uno o dos renglones)."""
+    t = _tramo(plano, r"^[^\n]*\bDetalle\b[^\n]*\n", r"^[^\n]*(?:Abonad|\bTotal\b|Forma de pago|la suma de)", 1500)
+    if t is None:
+        return []
+    items, pendiente = [], None
+    for linea in t.splitlines():
+        l = linea.strip()
+        if not l or re.match(r"(Mes|Cantidad|Monto|Importe|Per[ií]odo)\b", l, re.I):
+            continue
+        montos = re.findall(MONTO_AR, l)
+        periodo = re.search(PERIODO, l)
+        texto = re.sub(PERIODO, " ", re.sub(MONTO_AR, " ", l))
+        texto = re.sub(r"(?:\s\d{1,4})+\s*$", "", " " + texto).strip(" -:·|")  # la cantidad
+        if montos:
+            desc = texto if sum(c.isalpha() for c in texto) >= 3 else pendiente
+            items.append({"detalle": (desc or "")[:120] or None, "periodo": periodo.group(1) if periodo else None,
+                          "monto": _importe(montos[-1])})
+            pendiente = None
+        elif sum(c.isalpha() for c in texto) >= 3:
+            pendiente = f"{pendiente} {texto}" if pendiente else texto
+    return items
+
+
+def leer_recibo(plano: str) -> dict:
+    """Recibo sin numeración de AFIP (p. ej. la Caja de Ciencias Económicas por la certificación de balances):
+    'Recibo Nº MPCA-174940792627', el total ('la suma de … 344.680,98' o lo abonado), el detalle y cómo se pagó.
+    Devuelve {} si el texto no es un recibo."""
+    m = RECIBO_NRO.search(plano or "")
+    if not m:
+        return {}
+    r: dict = {"es_recibo": True, "tipo": "Recibo", "numero": re.sub(r"\s", "", m.group(1)).upper()[:20]}
+
+    detalle = _detalle_recibo(plano)
+    suma = _montos_ar(_tramo(plano, r"la suma de\b", r"Recibo\s*N|\bDetalle\b") or "")
+    pagado_txt = _tramo(plano, r"Abonados?\s+de\s+la\s+siguiente\s+manera:?", r"N[uú]mero de comprobante|Fecha|Total", 300) or ""
+    pagado = _montos_ar(pagado_txt)
+    total_txt = re.search(r"\bTotal\b[^\d\n]{0,25}(" + MONTO_AR + ")", plano, re.I)
+    if suma:
+        r["importe"] = suma[0]
+    elif total_txt:
+        r["importe"] = _importe(total_txt.group(1))
+    elif pagado:
+        r["importe"] = sum(pagado, Decimal("0"))
+    elif detalle:
+        r["importe"] = sum((i["monto"] for i in detalle), Decimal("0"))
+    if detalle and r.get("importe") is not None:
+        suma_det = sum((i["monto"] for i in detalle), Decimal("0"))
+        if abs(suma_det - r["importe"]) > Decimal("0.01"):
+            r["aviso"] = f"Revisá el importe: el detalle suma $ {suma_det:,.2f} y el total leído es $ {r['importe']:,.2f}"
+
+    if detalle:
+        r["detalle"] = [{**i, "monto": float(i["monto"])} for i in detalle]
+        nombres = list(dict.fromkeys(i["detalle"] for i in detalle if i["detalle"]))
+        periodos = list(dict.fromkeys(i["periodo"] for i in detalle if i["periodo"]))
+        concepto = " + ".join(nombres)
+        if len(periodos) == 1:
+            mes, anio = periodos[0].split("/")
+            concepto += f" — período {int(mes):02d}/{anio}"
+        if concepto:
+            r["concepto"] = concepto[:200]
+
+    medio = next((re.sub(MONTO_AR, "", l).strip(" :-") for l in pagado_txt.splitlines()
+                  if re.search(MONTO_AR, l) and sum(c.isalpha() for c in l) >= 3), None)
+    comp = re.search(r"N[uú]mero de comprobante:?\s*([\w-]{4,30})", plano, re.I)
+    if medio or comp:
+        r["pago"] = {"medio": medio[:60] if medio else None, "comprobante": comp.group(1) if comp else None}
+    f = re.search(r"Fecha(?:\s+de\s+(?:pago|emisi[oó]n))?\s*:?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})", plano, re.I)
+    if f:
+        r["fecha"] = _fecha(f.group(1))
+    return r
+
+
 def leer_factura(contenido: bytes, qr_texto: str | None = None, cuit_apai: str = "") -> dict:
     texto, enlaces = _texto_pdf(contenido)
     qr = leer_qr_afip(qr_texto) or next((leer_qr_afip(u) for u in enlaces if leer_qr_afip(u)), None)
@@ -241,6 +342,18 @@ def leer_factura(contenido: bytes, qr_texto: str | None = None, cuit_apai: str =
             if 3 <= len(concepto) <= 200 and not re.match(r"^(Subtotal|Importe)", concepto, re.I):
                 d["concepto"] = concepto[:200]
 
+        # Recibo sin numeración de AFIP (sin punto de venta-número ni CAE): número de recibo, total y detalle
+        if not d.get("numero") and not d.get("cae") and not qr:
+            r = leer_recibo(plano)
+            if r.get("numero"):
+                d["fuente"].append("recibo")
+                for k in ("es_recibo", "tipo", "numero", "importe", "concepto", "detalle", "pago", "aviso"):
+                    if r.get(k) is not None:
+                        d[k] = r[k]
+                d.setdefault("fecha", r.get("fecha"))
+        if d.get("cuit") in EMISORES_CONOCIDOS:
+            d["razon_social"] = EMISORES_CONOCIDOS[d["cuit"]]
+
     # --- QR (manda sobre el texto en los datos que trae)
     if qr:
         d["fuente"].append("qr")
@@ -265,4 +378,4 @@ def a_json(d: dict) -> str:
         if isinstance(v, Decimal):
             return float(v)
         return v
-    return json.dumps({k: conv(v) for k, v in d.items()}, ensure_ascii=False)
+    return json.dumps({k: conv(v) for k, v in d.items()}, ensure_ascii=False, default=conv)

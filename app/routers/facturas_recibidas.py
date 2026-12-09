@@ -96,19 +96,32 @@ def procesar(db: Session, fr: FacturaRecibida, contenido: bytes, qr: str | None 
         prov.razon_social = f"CUIT {d['cuit']} (completar razón social)"  # quedó un rótulo leído por error
     if not nombre and not fr.proveedor_declarado and prov.razon_social.startswith("CUIT "):
         notas.append("No se pudo leer la razón social del proveedor: completala")
+    es_recibo = d.get("tipo") == "Recibo"
+    if d.get("es_recibo"):
+        pago = d.get("pago") or {}
+        notas.append("Recibo sin número de factura"
+                     + (f": pagado con {pago['medio']}" if pago.get("medio") else "")
+                     + (f" el {d['fecha']:%d/%m/%Y}" if isinstance(d.get("fecha"), date) else "")
+                     + (f" (comprobante {pago['comprobante']})" if pago.get("comprobante") else ""))
+    if d.get("aviso"):
+        notas.append(d["aviso"])
     if fr.comentario:
         notas.append("Comentario del proveedor: " + fr.comentario)
+    # Los recibos entran como Honorarios si el proveedor no tiene gastos anteriores (se cambia en Gastos)
+    categoria = previo.categoria if previo and previo.categoria else ("Honorarios" if es_recibo else None)
     g = Gasto(fecha=d["fecha"], tipo_comprobante=d.get("tipo") or "Factura C", punto_venta=d.get("punto_venta"),
               numero=d["numero"], proveedor_id=prov.id, razon_social=prov.razon_social, cuit=d["cuit"],
               importe=Decimal(str(d["importe"])), concepto=d.get("concepto") or (previo.concepto if previo else None),
-              rubro=prov.rubro or (previo.rubro if previo else None), categoria=previo.categoria if previo else None,
+              rubro=prov.rubro or (previo.rubro if previo else None), categoria=categoria,
               destino=previo.destino if previo else None, vencimiento=d.get("vencimiento"), cae=d.get("cae"),
               adjunto_url=f"/api/facturas-recibidas/{fr.id}/archivo", origen="portal", revisado=False,
               factura_recibida_id=fr.id, creado_por="Portal de proveedores", notas=" · ".join(notas)[:400] or None)
     db.add(g)
     db.flush()
     fr.estado, fr.gasto_id = "cargada", g.id
-    fr.motivo = "Cargada como gasto pendiente de pago" + (" — no está a nombre de APAI" if d.get("receptor_es_apai") is False else "")
+    fr.motivo = (("Recibo cargado como gasto" + (f" ({categoria}: cambiala en Gastos si no corresponde)" if categoria else ""))
+                 if d.get("es_recibo") else "Cargada como gasto pendiente de pago") \
+        + (" — no está a nombre de APAI" if d.get("receptor_es_apai") is False else "")
     return d
 
 
